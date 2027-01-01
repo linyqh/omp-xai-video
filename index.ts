@@ -2,19 +2,21 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { DEFAULT_XAI_BASE_URL, generateXaiVideo, sanitizeMessage, type XaiCredentials } from "./src/xai";
+import { DEFAULT_XAI_BASE_URL, generateXaiVideo, sanitizeMessage, type VideoRequest, type XaiCredentials } from "./src/xai";
 
 const DEFAULT_MODEL = "grok-imagine-video";
-/** xAI serves 1080p only as image-to-video on this model. */
-const HD_MODEL = "grok-imagine-video-1.5";
+const PRO_MODEL = "grok-imagine-video-1.5";
+const LITE_MODEL = "grok-imagine-video-1.5-lite";
+const DEFAULT_DURATION = 8;
 /** `xai-video` is a models.yml provider reserved for this tool, so a relay can serve video without rerouting xAI chat. */
 const XAI_PROVIDERS = ["xai-video", "xai", "xai-oauth"] as const;
 
 const DESCRIPTION = [
 	"Generate a short video with xAI Grok Imagine and save it as an MP4 file.",
 	"Each call submits a paid generation job (billed per output second); call it once per requested video and never retry a call that reported a job id.",
-	"Text-to-video by default; pass `image` to animate a still as the first frame.",
-	"On xAI, 1080p is image-to-video only (served by grok-imagine-video-1.5); omitted options use xAI's own defaults.",
+	"Use `image` for the first frame, `last_frame` for the ending, and `keyframes` for timed images. Repeat the first image as the last to make a loop.",
+	"Use `reference_images` for visual guidance, not fixed frames. All images accept public URLs, base64 data URLs, or local PNG/JPEG/WebP paths.",
+	"References, last_frame or keyframes select grok-imagine-video-1.5 by default (up to 720p). Text or first frame alone also supports 1080p on 1.5.",
 	"Generation usually takes 20 seconds to a few minutes.",
 ].join("\n");
 
@@ -54,11 +56,14 @@ function sniffImageMime(bytes: Uint8Array): string | undefined {
 	return undefined;
 }
 
-/** Turns the `image` argument into a URL xAI accepts: https as-is, local files inlined as data URLs. */
+/** Remote images go directly to xAI; local images are inlined. */
 async function resolveImage(input: string, cwd: string): Promise<string> {
-	if (/^https?:\/\//i.test(input)) return input;
+	if (/^https?:\/\//i.test(input)) {
+		if (!URL.canParse(input)) throw new Error("invalid image URL");
+		return input;
+	}
 	if (input.startsWith("data:")) {
-		if (/^data:image\/(png|jpeg|webp);base64,/i.test(input)) return input;
+		if (/^data:image\/(png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$/i.test(input)) return input;
 		throw new Error("image data URLs must be base64 PNG, JPEG, or WebP");
 	}
 	const file = expandPath(input, cwd);
@@ -70,7 +75,125 @@ async function resolveImage(input: string, cwd: string): Promise<string> {
 	}
 	const mime = sniffImageMime(bytes);
 	if (!mime) throw new Error(`image ${displayPath(file, cwd)} is not a PNG, JPEG, or WebP file`);
-	return `data:${mime};base64,${Buffer.from(bytes).toBase64()}`;
+	return `data:${mime};base64,${bytes.toBase64()}`;
+}
+
+function videoParameters(T: ExtensionAPI["typebox"]["Type"]) {
+	const source = T.String({ minLength: 1 });
+	return T.Object({
+		prompt: T.String({ minLength: 1, description: "What the video should show, including motion and camera direction." }),
+		image: T.Optional(T.String({ minLength: 1, description: "First frame. With references, this takes <IMAGE_0>." })),
+		last_frame: T.Optional(T.String({ minLength: 1, description: "Pin the final frame, with or without an opening image." })),
+		reference_images: T.Optional(
+			T.Array(source, {
+				minItems: 1,
+				maxItems: 14,
+				description: "Ordered references: use <IMAGE_0>, <IMAGE_1>, ... in the prompt. Start at <IMAGE_1> if image is set.",
+			}),
+		),
+		keyframes: T.Optional(
+			T.Array(T.Object({ image: source, timestamp_s: T.Number({ exclusiveMinimum: 0 }) }), {
+				minItems: 1,
+				maxItems: 4,
+				description: "Pin up to 4 images strictly inside the clip, in distinct 1/3-second slots.",
+			}),
+		),
+		duration: T.Optional(T.Integer({ minimum: 1, maximum: 15, description: "Length in whole seconds (1-15, default 8)." })),
+		aspect_ratio: T.Optional(T.Enum(["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"])),
+		resolution: T.Optional(T.Enum(["480p", "720p", "1080p"])),
+		model: T.Optional(
+			T.String({
+				pattern: "\\S",
+				description: `Defaults to ${DEFAULT_MODEL}, or ${PRO_MODEL} for references, frame controls or 1080p.`,
+			}),
+		),
+		output_path: T.Optional(
+			T.String({
+				description: "Where to save the MP4, relative to the working directory. Defaults to xai-video-<job>.mp4.",
+			}),
+		),
+	});
+}
+
+interface VideoParams {
+	prompt: string;
+	image?: string;
+	last_frame?: string;
+	reference_images?: string[];
+	keyframes?: { image: string; timestamp_s: number }[];
+	duration?: number;
+	aspect_ratio?: string;
+	resolution?: string;
+	model?: string;
+}
+
+function selectModel(params: VideoParams): string {
+	const { reference_images: references, image, last_frame, keyframes, resolution, duration = DEFAULT_DURATION } = params;
+	const referenceMode = references !== undefined || last_frame !== undefined || keyframes !== undefined;
+	const model = params.model ?? (referenceMode || resolution === "1080p" ? PRO_MODEL : DEFAULT_MODEL);
+	if (resolution === "1080p" && (referenceMode || model === DEFAULT_MODEL)) {
+		throw new Error("1080p requires text or a first frame alone on a 1.5 model; choose 720p instead");
+	}
+	if (referenceMode && model === LITE_MODEL) throw new Error(`${LITE_MODEL} does not support reference mode; use ${PRO_MODEL}`);
+	if (model === DEFAULT_MODEL) {
+		if (last_frame !== undefined || keyframes || (references && image !== undefined)) {
+			throw new Error(`Pinning frames in reference mode requires ${PRO_MODEL}`);
+		}
+		if (references && (references.length > 7 || duration > 10)) {
+			throw new Error(`${DEFAULT_MODEL} supports at most 7 references and 10 seconds in reference mode; use ${PRO_MODEL}`);
+		}
+	}
+	return model;
+}
+
+async function prepareRequest(params: VideoParams, cwd: string): Promise<VideoRequest> {
+	if (!params.prompt.trim()) throw new Error("prompt must not be blank");
+	const model = selectModel(params);
+	if (params.keyframes) {
+		const duration = params.duration ?? DEFAULT_DURATION;
+		// xAI rounds anchors to thirds of a second. A pin also occupies its endpoint.
+		const slots = new Set<number>();
+		if (params.image !== undefined) slots.add(0);
+		if (params.last_frame !== undefined) slots.add(duration * 3);
+		for (const { timestamp_s: time } of params.keyframes) {
+			if (!(time > 0 && time < duration)) {
+				throw new Error(`keyframe timestamp_s must be between 0 and ${duration} (exclusive)`);
+			}
+			const slot = Math.round(time * 3);
+			if (slots.has(slot)) throw new Error("Frame times must occupy distinct 1/3-second slots");
+			slots.add(slot);
+		}
+	}
+
+	const request: VideoRequest = {
+		model,
+		prompt: params.prompt,
+		duration: params.duration,
+		aspectRatio: params.aspect_ratio,
+		resolution: params.resolution,
+	};
+	// Read local files one at a time so a batch of large references doesn't buffer all raw files at once.
+	let images: Map<string, string> | undefined;
+	async function resolve(source: string): Promise<string> {
+		const cached = images?.get(source);
+		if (cached) return cached;
+		const url = await resolveImage(source, cwd);
+		(images ??= new Map()).set(source, url);
+		return url;
+	}
+	if (params.image !== undefined) request.imageUrl = await resolve(params.image);
+	if (params.last_frame !== undefined) request.lastFrameUrl = await resolve(params.last_frame);
+	if (params.reference_images) {
+		request.referenceImageUrls = [];
+		for (const source of params.reference_images) request.referenceImageUrls.push(await resolve(source));
+	}
+	if (params.keyframes) {
+		request.keyframes = [];
+		for (const frame of params.keyframes) {
+			request.keyframes.push({ imageUrl: await resolve(frame.image), timestampS: frame.timestamp_s });
+		}
+	}
+	return request;
 }
 
 async function resolveCredentials(
@@ -99,44 +222,12 @@ async function resolveCredentials(
 }
 
 export default function xaiVideoExtension(pi: ExtensionAPI) {
-	// The typebox builder, unlike pi.zod, lets the host's ToolDefinition infer `params`.
-	const T = pi.typebox.Type;
-
 	pi.registerTool({
 		name: "xai_generate_video",
 		label: "xAI Video",
 		description: DESCRIPTION,
-		parameters: T.Object({
-			prompt: T.String({ description: "What the video should show, including motion and camera direction." }),
-			image: T.Optional(
-				T.String({
-					description: "First frame for image-to-video: an https URL, a data URL, or a local PNG/JPEG/WebP path.",
-				}),
-			),
-			duration: T.Optional(T.Integer({ minimum: 1, maximum: 15, description: "Length in whole seconds (1-15)." })),
-			aspect_ratio: T.Optional(T.Enum(["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"])),
-			resolution: T.Optional(T.Enum(["480p", "720p", "1080p"])),
-			model: T.Optional(T.String({ description: `xAI video model id. Defaults to ${DEFAULT_MODEL}.` })),
-			output_path: T.Optional(
-				T.String({
-					description: "Where to save the MP4, relative to the working directory. Defaults to xai-video-<job>.mp4.",
-				}),
-			),
-		}),
+		parameters: videoParameters(pi.typebox.Type),
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			let model = params.model;
-			if (!model && params.resolution === "1080p") {
-				if (!params.image) {
-					return textResult(
-						"1080p on xAI is image-to-video only; pass `image` or choose 720p. Nothing was submitted.",
-						{},
-						true,
-					);
-				}
-				model = HD_MODEL;
-			}
-			model ??= DEFAULT_MODEL;
-
 			let outputPath: string | undefined;
 			if (params.output_path !== undefined) {
 				if (params.output_path.trim() === "" || params.output_path.endsWith("/")) {
@@ -153,12 +244,13 @@ export default function xaiVideoExtension(pi: ExtensionAPI) {
 				}
 			}
 
-			let imageUrl: string | undefined;
+			let request: VideoRequest;
 			try {
-				imageUrl = params.image === undefined ? undefined : await resolveImage(params.image, ctx.cwd);
+				request = await prepareRequest(params, ctx.cwd);
 			} catch (error) {
 				return textResult(`${(error as Error).message}. Nothing was submitted.`, {}, true);
 			}
+			const { model } = request;
 
 			const credentials = await resolveCredentials(ctx, signal);
 			if (!credentials) {
@@ -173,14 +265,7 @@ export default function xaiVideoExtension(pi: ExtensionAPI) {
 			const progress = (text: string, details: VideoToolDetails) => onUpdate?.(textResult(text, details));
 			const outcome = await generateXaiVideo(
 				credentials,
-				{
-					model,
-					prompt: params.prompt,
-					duration: params.duration,
-					aspectRatio: params.aspect_ratio,
-					resolution: params.resolution,
-					imageUrl,
-				},
+				request,
 				{
 					signal,
 					onSubmitted: jobId => progress(`xAI job ${jobId} submitted; generating…`, { jobId, model }),
